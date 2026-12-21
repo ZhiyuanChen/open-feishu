@@ -32,6 +32,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -56,6 +57,19 @@ _BAD_NODE_STATES = {
     "powered_down",
     "unknown",
 }
+_FINISHED_JOB_STATES = {
+    "boot_fail",
+    "cancelled",
+    "completed",
+    "deadline",
+    "failed",
+    "node_fail",
+    "out_of_memory",
+    "preempted",
+    "timeout",
+}
+_STARTED_JOB_STATES = {"running", "suspended", "completing", "stopped", *_FINISHED_JOB_STATES}
+_JOB_TIME_FIELDS = ("submit_time", "start_time", "end_time")
 
 
 class SlurmBundle:
@@ -383,6 +397,8 @@ class SlurmWebGatewayClient:
         return _limited_collection("partitions", partitions, max_results)
 
     async def job(self, job_id: int, *, cluster: str | None = None) -> dict[str, Any]:
+        if _text(cluster) and _text(cluster) not in self.clusters:
+            raise ValueError(f"未知的 Slurm 集群：{_text(cluster)}，可选：{', '.join(self.clusters)}")
         clusters = (_text(cluster),) if _text(cluster) else self.clusters
         results = await asyncio.gather(
             *(self._request(name, f"job/{int(job_id)}") for name in clusters), return_exceptions=True
@@ -472,9 +488,10 @@ async def _list_jobs(
     if client is None:
         return _not_configured("Slurm")
     try:
-        return await client.jobs(state=state, user=user_result, max_results=max_results)
+        result = await client.jobs(state=state, user=user_result, max_results=max_results)
     except Exception as exc:  # noqa: BLE001 - external tool failures become structured tool results
         return _request_failed("Slurm", exc)
+    return await _localize_times(context, result)
 
 
 async def _get_job(context: BundleContext, *, job_id: int, cluster: str | None = None) -> Any:
@@ -486,13 +503,43 @@ async def _get_job(context: BundleContext, *, job_id: int, cluster: str | None =
         return _not_configured("Slurm")
     try:
         result = await client.job(job_id, cluster=cluster)
+    except ValueError as exc:
+        return ToolResult(ToolOutcome.FAILED, content=str(exc), is_error=True)
     except Exception as exc:  # noqa: BLE001 - external tool failures become structured tool results
         return _request_failed("Slurm", exc)
     if bool_config(_slurm_config(context).get("restrict_jobs_to_requester"), default=True):
-        jobs = result.get("jobs") or []
-        if any(normalize_identity(_text(job.get("user"))) not in access.owner_aliases for job in jobs):
-            return ToolResult(ToolOutcome.BLOCKED, content="只能查询请求者自己的 Slurm 作业", is_error=True)
-    return result
+        # Job ids repeat across clusters, so drop other users' jobs instead of refusing the whole answer.
+        jobs = [
+            job
+            for job in result.get("jobs") or []
+            if normalize_identity(_text(job.get("user"))) in access.owner_aliases
+        ]
+        if not jobs:
+            # Do not reveal whether another user's job exists.
+            return ToolResult(ToolOutcome.FAILED, content="没有找到你名下的这个 Slurm 作业", is_error=True)
+        result = {**result, "jobs": jobs}
+    return await _localize_times(context, result)
+
+
+async def _localize_times(context: BundleContext, result: dict[str, Any]) -> dict[str, Any]:
+    """把作业时间从 UTC 换成提问人时区，写法与 Loki SkyPilot 工具一致。"""
+    zone = _zone(await current_tool_context().current_timezone(context.timezone))
+    jobs = [
+        {**job, **{key: _local_time(job[key], zone) for key in _JOB_TIME_FIELDS if job.get(key)}}
+        for job in result.get("jobs") or []
+    ]
+    return {**result, "jobs": jobs, "timezone": zone.key}
+
+
+def _local_time(value: str, zone: ZoneInfo) -> str:
+    return datetime.fromisoformat(value).astimezone(zone).strftime("%Y-%m-%d %H:%M")
+
+
+def _zone(name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("Asia/Shanghai")
 
 
 async def _list_partitions(context: BundleContext, *, max_results: int = 50) -> Any:
@@ -636,8 +683,13 @@ def _compact_job(item: dict[str, Any]) -> dict[str, Any]:
             "tres_per_job": _text(item.get("tres_per_job")),
             "reason": _text(item.get("state_reason") or state_info.get("reason") or item.get("reason")),
             "submit_time": _iso(_epoch(item.get("submit_time") or time_info.get("submission"))),
-            "start_time": _iso(start),
-            "end_time": _iso(_epoch(item.get("end_time") or time_info.get("end"))),
+            # slurmctld reports planned times for jobs that have not started or finished yet.
+            "start_time": _iso(start) if _STARTED_JOB_STATES.intersection(states) else None,
+            "end_time": (
+                _iso(_epoch(item.get("end_time") or time_info.get("end")))
+                if _FINISHED_JOB_STATES.intersection(states)
+                else None
+            ),
             "elapsed_seconds": _number(time_info.get("elapsed")) or _running_seconds(states, start),
             "time_limit_minutes": _number(item.get("time_limit") or time_info.get("limit")),
             "tres_alloc": _text(item.get("tres_alloc_str")) or _tres(tres.get("allocated")),

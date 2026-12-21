@@ -182,8 +182,10 @@ def test_slurmweb_gateway_config_registers_client(tmp_path: Path) -> None:
 def test_slurmweb_gateway_job_detail(tmp_path: Path) -> None:
     key = tmp_path / "jwt.key"
     key.write_text("gateway-key", encoding="utf-8")
+    # Job ids are per cluster: 7 is someone else's old job on a800-1 and the requester's job on 4090-3.
     jobs = {
-        7: {
+        ("a800-1", 7): {"job_id": 7, "user": "other", "state": {"current": ["COMPLETED"]}},
+        ("4090-3", 7): {
             "job_id": 7,
             "user": "qinghanw313",
             "state": {"current": ["COMPLETED"], "reason": "None"},
@@ -199,18 +201,29 @@ def test_slurmweb_gateway_job_detail(tmp_path: Path) -> None:
             "working_directory": "/home/qinghanw313/run",
             "script": "export TOKEN=secret",
         },
-        8: {"job_id": 8, "user": "other", "state": {"current": ["RUNNING"]}},
+        ("a800-1", 8): {"job_id": 8, "user": "other", "state": {"current": ["RUNNING"]}},
+        # slurmctld fills end_time with the planned end for running jobs.
+        ("a800-1", 9): {
+            "job_id": 9,
+            "user": "qinghanw313",
+            "job_state": ["RUNNING"],
+            "start_time": 1766300060,
+            "end_time": 1766307260,
+        },
     }
+    requests: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        job_id = int(request.url.path.rsplit("/", 1)[1])
-        return httpx.Response(200, json=jobs[job_id])
+        requests.append(request.url.path)
+        _, _, _, cluster, _, job_id = request.url.path.split("/")
+        job = jobs.get((cluster, int(job_id)))
+        return httpx.Response(200, json=job) if job else httpx.Response(404)
 
-    async def run() -> tuple[Any, Any]:
+    async def run() -> tuple[Any, Any, Any, Any]:
         register_bundled_integrations()
         config = {
             "gateway_url": "http://slurm-web-gateway:5011",
-            "cluster": "a800-1",
+            "cluster": "a800-1,4090-3",
             "jwt_key_file": str(key),
             "transport": httpx.MockTransport(handler),
         }
@@ -218,29 +231,40 @@ def test_slurmweb_gateway_job_detail(tmp_path: Path) -> None:
         with use_tool_context(ToolContext(user={"user_id": "qinghanw313"})):
             own = await registry.dispatch("get_slurm_job", {"job_id": 7})
             other = await registry.dispatch("get_slurm_job", {"job_id": 8})
-        return own, other
+            running = await registry.dispatch("get_slurm_job", {"job_id": 9})
+            requests.clear()
+            unknown = await registry.dispatch("get_slurm_job", {"job_id": 7, "cluster": "../../api/users"})
+        return own, other, running, unknown
 
-    own, other = asyncio.run(run())
+    own, other, running, unknown = asyncio.run(run())
 
-    assert own.content["jobs"] == [
-        {
-            "job_id": 7,
-            "user": "qinghanw313",
-            "states": ["completed"],
-            "reason": "None",
-            "submit_time": "2025-12-21T06:53:20+00:00",
-            "start_time": "2025-12-21T06:54:20+00:00",
-            "end_time": "2025-12-21T07:54:20+00:00",
-            "elapsed_seconds": 3600,
-            "time_limit_minutes": 120,
-            "tres_alloc": "cpu=8,gres/gpu=2",
-            "exit_code": 0,
-            "exit_status": ["success"],
-            "working_directory": "/home/qinghanw313/run",
-            "cluster": "a800-1",
-        }
-    ]
-    assert other.outcome is ToolOutcome.BLOCKED
+    assert own.content == {
+        "jobs": [
+            {
+                "job_id": 7,
+                "user": "qinghanw313",
+                "states": ["completed"],
+                "reason": "None",
+                "submit_time": "2025-12-21 14:53",
+                "start_time": "2025-12-21 14:54",
+                "end_time": "2025-12-21 15:54",
+                "elapsed_seconds": 3600,
+                "time_limit_minutes": 120,
+                "tres_alloc": "cpu=8,gres/gpu=2",
+                "exit_code": 0,
+                "exit_status": ["success"],
+                "working_directory": "/home/qinghanw313/run",
+                "cluster": "4090-3",
+            }
+        ],
+        "timezone": "Asia/Shanghai",
+    }
+    assert other.outcome is ToolOutcome.FAILED
+    assert other.content == "没有找到你名下的这个 Slurm 作业"
+    assert running.content["jobs"][0]["start_time"] == "2025-12-21 14:54"
+    assert "end_time" not in running.content["jobs"][0]
+    assert unknown.outcome is ToolOutcome.FAILED
+    assert requests == []
 
 
 def _decode_segment(segment: str) -> bytes:
