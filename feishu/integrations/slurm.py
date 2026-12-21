@@ -117,6 +117,25 @@ class SlurmBundle:
         )
         registry.add(
             Tool(
+                name="get_slurm_job",
+                description=(
+                    "通过配置的 Slurm 客户端读取单个作业详情，包括提交/开始/结束时间、已运行时长、时限、"
+                    "资源、退出码和工作目录；也能查已结束的作业。"
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "integer", "description": "Slurm 作业号。"},
+                        "cluster": {"type": "string", "description": "可选集群名；不填时查询所有已配置集群。"},
+                    },
+                    "required": ["job_id"],
+                    "additionalProperties": False,
+                },
+                handler=lambda job_id, cluster=None: _get_job(context, job_id=job_id, cluster=cluster),
+            )
+        )
+        registry.add(
+            Tool(
                 name="list_slurm_partitions",
                 description="通过配置的 Slurm 客户端读取分区列表。",
                 input_schema={
@@ -209,10 +228,27 @@ class SlurmRestdClient:
         partitions = [_compact_partition(item) for item in await self._collection("partitions")]
         return _limited_collection("partitions", partitions, max_results)
 
-    async def _collection(self, name: str) -> list[dict[str, Any]]:
-        payload = await self._request("GET", self._path(f"{name}/"))
+    async def job(self, job_id: int, *, cluster: str | None = None) -> dict[str, Any]:
+        path = f"job/{int(job_id)}"
+        parts: list[Any] = await asyncio.gather(
+            self._collection(path, plugin="slurmdb", key="jobs"),
+            self._collection(path, key="jobs"),
+            return_exceptions=True,
+        )
+        accounting, controller = parts
+        if isinstance(accounting, BaseException) and isinstance(controller, BaseException):
+            raise accounting
+        merged: dict[str, Any] = {}
+        # Finished jobs leave the controller queue, so either side may be missing.
+        for part in (accounting, controller):
+            if isinstance(part, list) and part:
+                merged.update(part[0])
+        return {"jobs": [_compact_job_detail(merged)] if merged else []}
+
+    async def _collection(self, name: str, *, plugin: str = "slurm", key: str | None = None) -> list[dict[str, Any]]:
+        payload = await self._request("GET", self._path(f"{name}/", plugin=plugin))
         data = payload if isinstance(payload, dict) else {}
-        items = data.get(name)
+        items = data.get(key or name)
         return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -231,8 +267,8 @@ class SlurmRestdClient:
             response.raise_for_status()
             return response.json()
 
-    def _path(self, suffix: str) -> str:
-        return f"/slurm/{self.api_version}/{suffix.lstrip('/')}"
+    def _path(self, suffix: str, *, plugin: str = "slurm") -> str:
+        return f"/{plugin}/{self.api_version}/{suffix.lstrip('/')}"
 
 
 class SlurmWebGatewayClient:
@@ -346,6 +382,21 @@ class SlurmWebGatewayClient:
         ]
         return _limited_collection("partitions", partitions, max_results)
 
+    async def job(self, job_id: int, *, cluster: str | None = None) -> dict[str, Any]:
+        clusters = (_text(cluster),) if _text(cluster) else self.clusters
+        results = await asyncio.gather(
+            *(self._request(name, f"job/{int(job_id)}") for name in clusters), return_exceptions=True
+        )
+        jobs = []
+        for name, result in zip(clusters, results, strict=True):
+            if isinstance(result, httpx.HTTPStatusError) and result.response.status_code == 404:
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            if isinstance(result, dict):
+                jobs.append({**_compact_job_detail(result), "cluster": name})
+        return {"jobs": jobs}
+
     async def _request_all(self, path: str) -> dict[str, Any]:
         results = await asyncio.gather(*(self._request(cluster, path) for cluster in self.clusters))
         return dict(zip(self.clusters, results, strict=True))
@@ -424,6 +475,24 @@ async def _list_jobs(
         return await client.jobs(state=state, user=user_result, max_results=max_results)
     except Exception as exc:  # noqa: BLE001 - external tool failures become structured tool results
         return _request_failed("Slurm", exc)
+
+
+async def _get_job(context: BundleContext, *, job_id: int, cluster: str | None = None) -> Any:
+    access = await _authorize_slurm(context)
+    if isinstance(access, ToolResult):
+        return access
+    client = resolve_slurm_client(context, user=access.username)
+    if client is None:
+        return _not_configured("Slurm")
+    try:
+        result = await client.job(job_id, cluster=cluster)
+    except Exception as exc:  # noqa: BLE001 - external tool failures become structured tool results
+        return _request_failed("Slurm", exc)
+    if bool_config(_slurm_config(context).get("restrict_jobs_to_requester"), default=True):
+        jobs = result.get("jobs") or []
+        if any(normalize_identity(_text(job.get("user"))) not in access.owner_aliases for job in jobs):
+            return ToolResult(ToolOutcome.BLOCKED, content="只能查询请求者自己的 Slurm 作业", is_error=True)
+    return result
 
 
 async def _list_partitions(context: BundleContext, *, max_results: int = 50) -> Any:
@@ -573,6 +642,22 @@ def _compact_job(item: dict[str, Any]) -> dict[str, Any]:
             "time_limit_minutes": _number(item.get("time_limit") or time_info.get("limit")),
             "tres_alloc": _text(item.get("tres_alloc_str")) or _tres(tres.get("allocated")),
             "tres_req": _text(item.get("tres_req_str")) or _tres(tres.get("requested")),
+        }
+    )
+
+
+def _compact_job_detail(item: dict[str, Any]) -> dict[str, Any]:
+    exit_code = _mapping(item.get("exit_code"))
+    # `script` and `submit_line` are left out on purpose: they often carry secrets.
+    return _drop_empty(
+        {
+            **_compact_job(item),
+            "exit_code": _number(exit_code.get("return_code")),
+            "exit_status": _states(exit_code.get("status")),
+            "working_directory": _text(item.get("working_directory") or item.get("current_working_directory")),
+            "command": _text(item.get("command")),
+            "stdout": _text(item.get("stdout_expanded")),
+            "stderr": _text(item.get("stderr_expanded")),
         }
     )
 

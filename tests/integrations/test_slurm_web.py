@@ -179,5 +179,69 @@ def test_slurmweb_gateway_config_registers_client(tmp_path: Path) -> None:
     assert payload["sub"] == "qinghanw313"
 
 
+def test_slurmweb_gateway_job_detail(tmp_path: Path) -> None:
+    key = tmp_path / "jwt.key"
+    key.write_text("gateway-key", encoding="utf-8")
+    jobs = {
+        7: {
+            "job_id": 7,
+            "user": "qinghanw313",
+            "state": {"current": ["COMPLETED"], "reason": "None"},
+            "time": {
+                "submission": 1766300000,
+                "start": 1766300060,
+                "end": 1766303660,
+                "elapsed": 3600,
+                "limit": {"set": True, "infinite": False, "number": 120},
+            },
+            "tres": {"allocated": [{"type": "cpu", "count": 8}, {"type": "gres", "name": "gpu", "count": 2}]},
+            "exit_code": {"status": ["SUCCESS"], "return_code": {"set": True, "infinite": False, "number": 0}},
+            "working_directory": "/home/qinghanw313/run",
+            "script": "export TOKEN=secret",
+        },
+        8: {"job_id": 8, "user": "other", "state": {"current": ["RUNNING"]}},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        job_id = int(request.url.path.rsplit("/", 1)[1])
+        return httpx.Response(200, json=jobs[job_id])
+
+    async def run() -> tuple[Any, Any]:
+        register_bundled_integrations()
+        config = {
+            "gateway_url": "http://slurm-web-gateway:5011",
+            "cluster": "a800-1",
+            "jwt_key_file": str(key),
+            "transport": httpx.MockTransport(handler),
+        }
+        registry = build_tool_registry(["slurm"], BundleContext(extra={"slurm": config}))
+        with use_tool_context(ToolContext(user={"user_id": "qinghanw313"})):
+            own = await registry.dispatch("get_slurm_job", {"job_id": 7})
+            other = await registry.dispatch("get_slurm_job", {"job_id": 8})
+        return own, other
+
+    own, other = asyncio.run(run())
+
+    assert own.content["jobs"] == [
+        {
+            "job_id": 7,
+            "user": "qinghanw313",
+            "states": ["completed"],
+            "reason": "None",
+            "submit_time": "2025-12-21T06:53:20+00:00",
+            "start_time": "2025-12-21T06:54:20+00:00",
+            "end_time": "2025-12-21T07:54:20+00:00",
+            "elapsed_seconds": 3600,
+            "time_limit_minutes": 120,
+            "tres_alloc": "cpu=8,gres/gpu=2",
+            "exit_code": 0,
+            "exit_status": ["success"],
+            "working_directory": "/home/qinghanw313/run",
+            "cluster": "a800-1",
+        }
+    ]
+    assert other.outcome is ToolOutcome.BLOCKED
+
+
 def _decode_segment(segment: str) -> bytes:
     return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))

@@ -27,6 +27,7 @@ def test_registry() -> None:
     assert registry.get("get_slurm_cluster_status").name == "get_slurm_cluster_status"
     assert registry.get("list_slurm_nodes").name == "list_slurm_nodes"
     assert registry.get("list_slurm_jobs").name == "list_slurm_jobs"
+    assert registry.get("get_slurm_job").name == "get_slurm_job"
     assert registry.get("list_slurm_partitions").name == "list_slurm_partitions"
 
 
