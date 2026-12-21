@@ -29,6 +29,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -540,7 +541,15 @@ def _compact_node(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _compact_job(item: dict[str, Any]) -> dict[str, Any]:
-    states = _states(item.get("job_state") or item.get("state") or item.get("states"))
+    # slurmctld uses flat fields (job_state, submit_time); slurmdbd nests them (state, time, tres).
+    state = item.get("state")
+    state_info = state if isinstance(state, Mapping) else {}
+    time_info = _mapping(item.get("time"))
+    tres = _mapping(item.get("tres"))
+    flat_state = None if isinstance(state, Mapping) else state
+    states = _states(item.get("job_state") or state_info.get("current") or flat_state or item.get("states"))
+    start = _epoch(item.get("start_time") or time_info.get("start"))
+    gres = item.get("gres_detail")
     return _drop_empty(
         {
             "job_id": item.get("job_id") or item.get("id"),
@@ -548,17 +557,61 @@ def _compact_job(item: dict[str, Any]) -> dict[str, Any]:
             "user": _text(item.get("user_name") or item.get("user")),
             "account": _text(item.get("account")),
             "partition": _text(item.get("partition")),
+            "qos": _text(item.get("qos")),
             "states": states,
             "nodes": _text(item.get("nodes") or item.get("node_list")),
-            "reason": _text(item.get("state_reason") or item.get("reason")),
-            "submit_time": item.get("submit_time"),
-            "start_time": item.get("start_time"),
-            "end_time": item.get("end_time"),
-            "time_limit": item.get("time_limit"),
-            "tres_alloc": _text(item.get("tres_alloc_str") or item.get("tres_alloc")),
-            "tres_req": _text(item.get("tres_req_str") or item.get("tres_req")),
+            "node_count": _number(item.get("node_count")),
+            "cpus": _number(item.get("cpus")),
+            "gres": ",".join(_string_list(gres)) if isinstance(gres, list) else _text(gres),
+            "tres_per_node": _text(item.get("tres_per_node")),
+            "tres_per_job": _text(item.get("tres_per_job")),
+            "reason": _text(item.get("state_reason") or state_info.get("reason") or item.get("reason")),
+            "submit_time": _iso(_epoch(item.get("submit_time") or time_info.get("submission"))),
+            "start_time": _iso(start),
+            "end_time": _iso(_epoch(item.get("end_time") or time_info.get("end"))),
+            "elapsed_seconds": _number(time_info.get("elapsed")) or _running_seconds(states, start),
+            "time_limit_minutes": _number(item.get("time_limit") or time_info.get("limit")),
+            "tres_alloc": _text(item.get("tres_alloc_str")) or _tres(tres.get("allocated")),
+            "tres_req": _text(item.get("tres_req_str")) or _tres(tres.get("requested")),
         }
     )
+
+
+def _number(value: Any) -> Any:
+    # slurmrestd >= v0.0.40 wraps numbers as {"set": bool, "infinite": bool, "number": int}.
+    if isinstance(value, Mapping):
+        if value.get("infinite"):
+            return "infinite"
+        return value.get("number") if value.get("set", True) else None
+    return value
+
+
+def _epoch(value: Any) -> int | None:
+    number = _number(value)
+    return number if isinstance(number, int) and number > 0 else None
+
+
+def _iso(epoch: int | None) -> str | None:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat() if epoch else None
+
+
+def _running_seconds(states: list[str], start: int | None) -> int | None:
+    return max(0, int(time.time()) - start) if start and "running" in states else None
+
+
+def _tres(value: Any) -> str:
+    if not isinstance(value, list):
+        return ""
+    parts = []
+    for item in value:
+        if isinstance(item, Mapping) and item.get("type"):
+            name = f"{item['type']}/{item['name']}" if item.get("name") else str(item["type"])
+            parts.append(f"{name}={item.get('count')}")
+    return ",".join(parts)
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _compact_partition(item: dict[str, Any]) -> dict[str, Any]:
